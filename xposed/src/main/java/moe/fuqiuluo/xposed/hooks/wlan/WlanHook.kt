@@ -63,20 +63,28 @@ object WlanHook {
         if (!FakeLoc.hookWifi) return
 
         wifiClazz.hookAllMethods("getConnectionInfo", beforeHook {
-            val packageName = args[0] as String
+            val packageName = args.getOrNull(0) as? String
+            if (packageName.isNullOrEmpty()) {
+                return@beforeHook
+            }
+            
             if (FakeLoc.enableDebugLog)
                 Logger.debug("In getConnectionInfo with caller: $packageName, state: ${FakeLoc.enableMockWifi}")
 
             if (FakeLoc.enableMockWifi && !BinderUtils.isSystemPackages(packageName)) {
-                val wifiInfo = WifiInfo::class.java.getConstructor().newInstance()
-                XposedHelpers.callMethod(wifiInfo, "setMacAddress", "02:00:00:00:00:00")
-                XposedHelpers.callMethod(wifiInfo, "setBSSID", "02:00:00:00:00:00")
-                result = wifiInfo
+                runCatching {
+                    val wifiInfo = WifiInfo::class.java.getConstructor().newInstance()
+                    XposedHelpers.callMethod(wifiInfo, "setMacAddress", "02:00:00:00:00:00")
+                    XposedHelpers.callMethod(wifiInfo, "setBSSID", "02:00:00:00:00:00")
+                    result = wifiInfo
+                }.onFailure {
+                    Logger.error("Failed to create fake WifiInfo", it)
+                }
             }
         })
 
         wifiClazz.hookAllMethods("getScanResults", afterHook {
-            val packageName = args[0] as? String
+            val packageName = args.getOrNull(0) as? String
             if (packageName.isNullOrEmpty()) {
                 return@afterHook
             }
@@ -84,7 +92,16 @@ object WlanHook {
             if (FakeLoc.enableDebugLog)
                 Logger.debug("In getScanResults with caller: $packageName, state: ${FakeLoc.enableMockWifi}")
 
-            if(FakeLoc.enableMockWifi) {
+            // 【重要修复】只对非系统应用清空 WiFi 扫描结果，避免影响系统功能
+            if (FakeLoc.enableMockWifi && !BinderUtils.isSystemPackages(packageName)) {
+                // result 可能为 null
+                if (result == null) {
+                    if (FakeLoc.enableDebugLog) {
+                        Logger.debug("getScanResults: result is null, skipping")
+                    }
+                    return@afterHook
+                }
+                
                 if (result is List<*>) {
                     result = arrayListOf<Any>()
                     return@afterHook
@@ -99,19 +116,22 @@ object WlanHook {
                 // 上面的代码在高版本将无效导致应用可以通过网络AGPS到正常的位置（现象就是位置拉回）
                 // 这里针对一个普通的版本进行一个修复
                 val resultClass = result.javaClass
-                if (resultClass.name.contains("ParceledListSlice")) runCatching {
-                    val constructor = resultClass.getConstructor(List::class.java)
-                    if (!constructor.isAccessible) {
-                        constructor.isAccessible = true
+                if (resultClass.name.contains("ParceledListSlice")) {
+                    runCatching {
+                        val constructor = resultClass.getConstructor(List::class.java)
+                        if (!constructor.isAccessible) {
+                            constructor.isAccessible = true
+                        }
+                        result = constructor.newInstance(emptyList<Any>())
+                    }.onFailure {
+                        Logger.error("getScanResults: ParceledListSlice failed", it)
                     }
-                    result = constructor.newInstance(emptyList<Any>())
                     return@afterHook
-                }.onFailure {
-                    Logger.error("getScanResults: ParceledListSlice failed", it)
                 }
 
+                // 未知类型才打印错误日志
                 if (FakeLoc.enableDebugLog) {
-                    Logger.error("getScanResults: Unknown return type: ${result?.javaClass?.name}")
+                    Logger.warn("getScanResults: Unknown return type: ${resultClass.name}")
                 }
             }
         })
